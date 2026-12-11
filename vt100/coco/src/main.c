@@ -1,9 +1,8 @@
 /**
  * @brief FujiNet VT100 terminal for the CoCo 3 (80x24) and CoCo 1/2 (42x24).
  *
- * Mirrors the Atari port (prompt for a devicespec, open N:, loop) but uses
- * the Apple II port's polling read loop since the CoCo lacks PROCEED.
- * Transport is fujinet-lib-coco.
+ * Mirrors the Atari port (prompt for a devicespec, open N:, loop). Reads wait
+ * on the proceed line where the FujiNet has one, else poll every pass.
  */
 
 #include <cmoc.h>
@@ -14,10 +13,6 @@
 #include "fujinet-fuji.h"
 
 #define RXSZ 320
-
-#ifndef VT100_VERSION
-#define VT100_VERSION "dev"
-#endif
 
 #define PB_CREATOR  0x0901
 #define PB_APP      0x02
@@ -71,6 +66,13 @@ static unsigned char rx_buf[RXSZ];
 #define rx_buf ((unsigned char *) 0x0400)
 #endif
 static unsigned char running;
+
+#define POLL_QUIET     30       /* with proceed: ask anyway after this many jiffies */
+#define PROCEED_MISSES 3        /* unannounced reads in a row: proceed is given up */
+#define PROCEED_RATE   8        /* the line toggles every 2 * this ms while bytes wait */
+
+static uint8_t net_dev, proceed, misses, more;
+static word polled;
 
 /* Bare URL of a one-shot N-path session, held for offer_save(); empty if
    none pending. oneshot_too_long: URL exceeded PB_URL_LEN, show a message
@@ -573,7 +575,8 @@ static void pb_move_selection(unsigned char old_sel, unsigned char new_sel)
     screen_overlay_line(2 + new_sel, ">");
 }
 
-/* Blank input keeps the current field. Saves only when both end up non-empty. */
+/* Blank keeps the current field; on a new entry a blank type is telnet. Saves
+   only when name and URL are both set. */
 static void pb_edit(unsigned char idx)
 {
     PBEntry *e = PB_CURRENT;
@@ -582,18 +585,23 @@ static void pb_edit(unsigned char idx)
     char nb[4];
 
     unsigned char scheme;
+    unsigned char old = pb_load(idx, e);
 
-    pb_load(idx, e);
-
-    feed("\x1b[2J\x1b[HEDIT SLOT ");
+    feed(old ? "\x1b[2J\x1b[HEDIT SLOT " : "\x1b[2J\x1b[HNEW ENTRY, SLOT ");
     itoa10(idx + 1, nb);
     feed(nb);
     feed("\r\n\r\n");
 
-    feed("CURRENT TYPE: ");
-    feed(e->scheme == SCH_CPM ? "CPM" : e->scheme == SCH_SSH ? "SSH" :
-         e->scheme == SCH_TELNET ? "TELNET" : "OTHER");
-    feed("\r\nTYPE (T=TELNET S=SSH C=CPM, BLANK=OTHER)?\r\n");
+    if (old)
+    {
+        feed("CURRENT TYPE: ");
+        feed(e->scheme == SCH_CPM ? "CPM" : e->scheme == SCH_SSH ? "SSH" :
+             e->scheme == SCH_TELNET ? "TELNET" : "OTHER");
+        feed("\r\nTYPE (T=TELNET S=SSH C=CPM BLANK=KEEP)?\r\n");
+    }
+    else
+        feed("TYPE (T/BLANK=TELNET S=SSH C=CPM)?\r\n");
+    feed("OTHERS: START URL WITH PROTOCOL://\r\n");
     screen_flush();
     nb[0] = 0;
     term_get_line(nb, sizeof(nb));
@@ -601,7 +609,7 @@ static void pb_edit(unsigned char idx)
     if (nb[0] == 'C' || nb[0] == 'c')      scheme = SCH_CPM;
     else if (nb[0] == 'S' || nb[0] == 's') scheme = SCH_SSH;
     else if (nb[0] == 'T' || nb[0] == 't') scheme = SCH_TELNET;
-    else                                   scheme = e->scheme;
+    else                                   scheme = old ? e->scheme : SCH_TELNET;
 
     if (scheme == SCH_CPM)
     {
@@ -613,16 +621,26 @@ static void pb_edit(unsigned char idx)
         return;
     }
 
-    feed("\r\nCURRENT NAME: ");
-    feed(e->name[0] ? (const char *) e->name : "(NONE)");
-    feed("\r\nNEW NAME (BLANK = KEEP, MAX 15)?\r\n");
+    if (old)
+    {
+        feed("\r\nCURRENT NAME: ");
+        feed(e->name);
+        feed("\r\nNEW NAME (BLANK = KEEP, MAX 15)?\r\n");
+    }
+    else
+        feed("\r\nNAME (MAX 15)?\r\n");
     screen_flush();
     name[0] = 0;
     term_get_line(name, PB_NAME_LEN);
 
-    feed("\r\nCURRENT URL: ");
-    feed(e->url[0] ? (const char *) e->url : "(NONE)");
-    feed("\r\nNEW URL (BLANK = KEEP, MAX 46)?\r\n");
+    if (old)
+    {
+        feed("\r\nCURRENT URL: ");
+        feed(e->url);
+        feed("\r\nNEW URL (BLANK = KEEP, MAX 46)?\r\n");
+    }
+    else
+        feed("\r\nURL (MAX 46)?\r\n");
     screen_flush();
     url[0] = 0;
     term_get_line(url, PB_URL_LEN);
@@ -678,7 +696,7 @@ static void offer_save(void)
     screen_flush();
 
     k = wait_key();
-    if (k != 'y')
+    if ((k | 0x20) != 'y')               /* either case */
     {
         oneshot_url[0] = 0;
         return;
@@ -761,6 +779,8 @@ static unsigned char pb_menu(void)
                 if (n != sel) { pb_move_selection(sel, n); sel = n; }
                 continue;
             }
+            if (k >= 'A')                    /* either case */
+                k |= 0x20;
             if (k == 'q')
                 return 0;
             if (k == 'n')                    /* one-shot URL; save offered on return */
@@ -825,8 +845,6 @@ static unsigned char pb_menu(void)
 /* F1 help. Direct hardware write (bypasses shadow); screen_redraw restores. */
 static void show_help(void)
 {
-    char ver[40];
-
     screen_overlay_clear();
     screen_overlay_line(0,  "FUJINET VT100 - KEY HELP");
 #ifdef COCO3
@@ -855,9 +873,7 @@ static void show_help(void)
     screen_overlay_line(12, "CLEAR + BREAK  = DISCONNECT");
 #endif
 
-    strcpy(ver, "VERSION: ");
-    strcat(ver, VT100_VERSION);
-    screen_overlay_line(14, ver);
+    screen_overlay_line(14, "VERSION: " VT100_VERSION);
     screen_overlay_line(16, "PRESS ANY KEY TO RETURN");
 
     while (HELP_KEY()) ;                               /* let the help key lift */
@@ -889,7 +905,7 @@ static void send_fkey(unsigned char idx)
     network_write(devicespec, seq, 3);
 }
 
-/* keyboard -> network. CTRL+BREAK quits, F1 shows help, plain arrows send
+/* keyboard -> network. CTRL+BREAK disconnects, F1 shows help, plain arrows send
    DECCKM-aware sequences, CTRL+left/right send BS/TAB, CLEAR sends DEL;
    everything else goes via decode_key. CoCo 1/2: CLEAR for CTRL,
    SHIFT-BREAK for F1, SHIFT+left for DEL. */
@@ -955,50 +971,63 @@ static void out_keys(void)
 
 /* Drain FujiNet's buffered bytes into the engine and flush ONCE at the end -
    a flush per read would be a full-screen blit per chunk. Iteration-capped so
-   the keyboard still gets serviced during a continuous stream. */
+   the keyboard still gets serviced during a continuous stream. With proceed,
+   status is asked only when the line fires, after POLL_QUIET jiffies, or
+   while bytes were left behind. */
 static void in_data(void)
 {
-    int16_t n;
+    uint16_t bw, n;
+    uint8_t conn, err;
     unsigned char got = 0;
     unsigned char iters = 0;
-    uint16_t sbw;
-    uint8_t sconn, serr;
-    static unsigned char idle = 0;
+    unsigned char told = more;
+    word now = getTimer();
+
+    if (!more && proceed)
+    {
+        if (network_proceed())
+            told = 1;
+        else if ((word) (now - polled) < POLL_QUIET)
+            return;
+    }
+    polled = now;
+    more = 0;
 
     for (;;)
     {
-        n = network_read_nb(devicespec, rx_buf, RXSZ);
-
-        if (n < 0)
+        if (network_status(devicespec, &bw, &conn, &err) != FN_ERR_OK)
         {
             running = 0;
             break;
         }
-        if (n == 0)
+        if (!bw)
         {
-            /* Empty read: poll for EOF every few idle passes (extended error
-               136 = remote closed, same as the Atari port). Rate-limited to
-               avoid two FujiNet round-trips per loop while idle. */
-            if (++idle >= 8)
-            {
-                idle = 0;
-                network_status(devicespec, &sbw, &sconn, &serr);
-                if (serr == 136)
-                    running = 0;
-            }
+            if (err == 136)               /* remote closed, as the Atari port */
+                running = 0;
             break;
         }
-        idle = 0;
 
-        vt_write(rx_buf, (uint16_t) n);
+        n = bw > (uint16_t) RXSZ ? (uint16_t) RXSZ : bw;
+        if (network_bus_read(net_dev, rx_buf, n) != n)
+            break;
+        vt_write(rx_buf, n);
         got = 1;
 
         if (++iters >= 8)                 /* yield to the keyboard */
+        {
+            more = 1;
             break;
+        }
     }
 
     if (got)
+    {
+        if (told)
+            misses = 0;
+        else if (proceed && ++misses >= PROCEED_MISSES)
+            proceed = 0;
         screen_flush();
+    }
 }
 
 static void connect_and_run(void)
@@ -1017,6 +1046,13 @@ static void connect_and_run(void)
         while (!inkey()) ;
         return;
     }
+
+    net_dev = FUJI_DEVICEID_NETWORK + network_unit(devicespec) - 1;
+    more = misses = 0;
+    proceed = network_has_proceed();
+    if (proceed)
+        network_set_interrupt_rate(devicespec, PROCEED_RATE);
+    polled = getTimer();
 
     feed("\x1b[2J\x1b[H");
     screen_flush();
