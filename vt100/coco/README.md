@@ -15,7 +15,7 @@ The CoCo 1/2 needs 32K. The disk boots `AUTOEXEC.BAS`, which runs `VT100.BIN`, a
 make
 ```
 
-This needs `cmoc`, `decb` and `python3`, or prefix the command with `defoogi`. fujinet-lib and hirestxt-mod (the no-VT52 build) are downloaded into `_cache/`. Override them with `FUJINET_LIB=` and `HIRESTXT_LIB=`, which take a version, a directory, or a git URL. The result is `vt100.dsk`.
+This needs `cmoc`, `decb`, `python3` and `git`; the help screen shows the commit. With `defoogi`, build from the repository root so git can see it: `defoogi make -C vt100/coco`. fujinet-lib is cloned and built, and hirestxt-mod (the no-VT52 build) downloaded, into `_cache/`. Override them with `FUJINET_LIB=` and `HIRESTXT_LIB=`, which take a version, a directory, or a git URL. The result is `vt100.dsk`.
 
 `make test` adds `TEST.BIN`, a CoCo 3 engine test, to the disk.
 

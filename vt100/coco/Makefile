@@ -4,15 +4,27 @@ NAME   = vt100
 VPATH  = src
 PLATFORM = coco
 
-# CoCo 3: 80-col GIME text. CoCo 1/2: hirestxt 42x24 on a PMODE 4 screen at
-# $0E00-$25FF, so the program starts just above it.
+# CoCo 3: 80-col GIME text; $2000-$3FFF is the shadow's MMU window, so code
+# starts above it and variables go in BASIC's graphics pages below it.
+# --limit then covers only the variables; the code end is checked after the link.
+# CoCo 1/2: hirestxt 42x24 on a PMODE 4 screen at $0E00-$25FF, so the program
+# starts just above it.
+# Both: the stack runs down from $7F36 and was measured at under 200 bytes deep.
 C3_ORG   = 4000
+C3_DATA  = 0E00
+C3_LIMIT = 2000
+C3_CODE_LIMIT = 7E00
 C2_ORG   = 2600
-C2_LIMIT = 7B00
+C2_LIMIT = 7E00
 
-# Version shown on the F1 help screen. Scoped to vt100* tags so the monorepo's
+# Version shown on the help screen. Scoped to vt100* tags so the monorepo's
 # other app tags don't leak in; falls back to the short commit hash.
-VERSION := $(shell git describe --tags --always --dirty --match 'vt100*' 2>/dev/null || echo dev)
+VERSION := $(shell git describe --tags --always --dirty --match 'vt100*' 2>/dev/null)
+ifeq ($(VERSION),)
+  ifneq ($(filter-out clean distclean,$(or $(MAKECMDGOALS),all)),)
+    $(error git can't see the repo for the version; run make -C vt100/coco from the repo root)
+  endif
+endif
 
 # fnlib.py resolves where fujinet-lib comes from. FUJINET_LIB can be:
 #   empty                          - latest GitHub release (downloads to _cache/)
@@ -21,7 +33,7 @@ VERSION := $(shell git describe --tags --always --dirty --match 'vt100*' 2>/dev/
 #   a zip file path                - extract from a local zip
 #   a git URL                      - clone + build from source (use #branch suffix
 #                                    to pick a branch, e.g. URL#feature/foo)
-FUJINET_LIB ?=
+FUJINET_LIB ?= https://github.com/FujiNetWIFI/fujinet-lib.git
 
 # hirestxtlib.py takes the same forms. Empty = latest release, no-VT52 build.
 HIRESTXT_LIB ?=
@@ -71,7 +83,10 @@ build/c3 build/c2:
 	mkdir -p $@
 
 $(C3_BIN): $(C3_OBJS)
-	$(CMOC) --coco --org=$(C3_ORG) -o $@ $(C3_OBJS) -L$(FUJINET_LIB_DIR) -l$(FUJINET_LIB_LDLIB)
+	$(CMOC) --coco --org=$(C3_ORG) --data=$(C3_DATA) --limit=$(C3_LIMIT) -o $@ $(C3_OBJS) -L$(FUJINET_LIB_DIR) -l$(FUJINET_LIB_LDLIB)
+	@od -An -tu1 -N5 $@ | awk -v lim=$$((0x$(C3_CODE_LIMIT))) \
+	  '{ e = $$2*256 + $$3 + $$4*256 + $$5; if (e > lim) { printf "code limit set at $$%X but code ends at $$%X\n", lim, e; exit 1 } }' \
+	  || { rm -f $@; exit 1; }
 
 $(C2_BIN): $(C2_OBJS)
 	$(CMOC) --coco --org=$(C2_ORG) --limit=$(C2_LIMIT) -o $@ $(C2_OBJS) \

@@ -6,7 +6,9 @@
 #include <coco.h>
 
 /* RUNM via the ROM: filename into the line buffer, CHARAD pointing at it,
-   then BASIC's RUN at $AE75, which takes the ML path for 'M'. */
+   then BASIC's RUN at $AE75, which takes the ML path for 'M'. It runs on
+   BASIC's stack (INISTK), so the program returns to BASIC, not to this
+   loader, which VT100C2 overwrites. */
 static void runm(const char *filename)
 {
     *((uint16_t *) 0x2dd) = 0x4D22;
@@ -15,6 +17,8 @@ static void runm(const char *filename)
 
     asm
     {
+INISTK  IMPORT
+        lds     INISTK
         ldd     #$4D1C
         jmp     $AE75
     }
